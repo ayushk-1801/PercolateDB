@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ayushk-1801/raft-kv/internal/raft"
+	"github.com/ayushk-1801/PercolateDB/internal/raft"
 )
 
 type NetworkTransport struct {

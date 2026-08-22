@@ -1,4 +1,4 @@
-module github.com/ayushk-1801/raft-kv
+module github.com/ayushk-1801/PercolateDB
 
 go 1.26.1
 

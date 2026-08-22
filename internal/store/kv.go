@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ayushk-1801/raft-kv/internal/raft"
+	"github.com/ayushk-1801/PercolateDB/internal/raft"
 )
 
 type Op struct {
@@ -17,18 +17,22 @@ type Op struct {
 	Value     string
 }
 
+type Snapshotter interface {
+	Snapshot(index int, snapshot []byte)
+}
+
 type KVStore struct {
 	mu sync.RWMutex
 	db map[string]string
 
 	applyCh <-chan raft.ApplyMsg
-	node    *raft.ConsensusModule
+	node    Snapshotter
 
 	lastApplied int
 	applyCond   *sync.Cond
 }
 
-func NewKVStore(applyCh <-chan raft.ApplyMsg, node *raft.ConsensusModule) *KVStore {
+func NewKVStore(applyCh <-chan raft.ApplyMsg, node Snapshotter) *KVStore {
 	kv := &KVStore{
 		db:      make(map[string]string),
 		applyCh: applyCh,
@@ -40,6 +44,15 @@ func NewKVStore(applyCh <-chan raft.ApplyMsg, node *raft.ConsensusModule) *KVSto
 }
 
 func (kv *KVStore) Snapshot() []byte {
+	kv.mu.RLock()
+	defer kv.mu.RUnlock()
+	return kv.snapshotLocked()
+}
+
+// snapshotLocked serializes the state while the caller holds kv.mu for either
+// reading or writing. Keeping lock ownership explicit avoids recursively
+// acquiring sync.RWMutex from the apply loop.
+func (kv *KVStore) snapshotLocked() []byte {
 	var buf bytes.Buffer
 	enc := gob.NewEncoder(&buf)
 	if err := enc.Encode(kv.db); err != nil {
@@ -84,6 +97,7 @@ func (kv *KVStore) readApplyCh() {
 
 		op, ok := msg.Command.(Op)
 		if ok {
+			var snapshotData []byte
 			kv.mu.Lock()
 			switch op.Operation {
 			case "PUT":
@@ -95,11 +109,14 @@ func (kv *KVStore) readApplyCh() {
 			kv.lastApplied = msg.CommandIndex
 			kv.applyCond.Broadcast()
 
-			if msg.CommandIndex%100 == 0 {
-				data := kv.Snapshot()
-				go kv.node.Snapshot(msg.CommandIndex, data)
+			if msg.CommandIndex%100 == 0 && kv.node != nil {
+				snapshotData = kv.snapshotLocked()
 			}
 			kv.mu.Unlock()
+
+			if snapshotData != nil {
+				kv.node.Snapshot(msg.CommandIndex, snapshotData)
+			}
 		}
 	}
 }

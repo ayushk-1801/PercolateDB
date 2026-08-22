@@ -40,7 +40,7 @@ The system is designed with a clean separation of concerns:
 
 ### Installation
 ```bash
-git clone https://github.com/ayushk-1801/raft-kv.git
+git clone https://github.com/ayushk-1801/PercolateDB.git
 cd raft-kv
 go mod download
 ```

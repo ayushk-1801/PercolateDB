@@ -7,12 +7,11 @@
 package raftpb
 
 import (
+	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
+	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
-
-	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
-	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 )
 
 const (
@@ -505,7 +504,7 @@ const file_internal_raftpb_raft_proto_rawDesc = "" +
 	"\x04Raft\x12@\n" +
 	"\vRequestVote\x12\x17.raftpb.RequestVoteArgs\x1a\x18.raftpb.RequestVoteReply\x12F\n" +
 	"\rAppendEntries\x12\x19.raftpb.AppendEntriesArgs\x1a\x1a.raftpb.AppendEntriesReply\x12L\n" +
-	"\x0fInstallSnapshot\x12\x1b.raftpb.InstallSnapshotArgs\x1a\x1c.raftpb.InstallSnapshotReplyB0Z.github.com/ayushk-1801/raft-kv/internal/raftpbb\x06proto3"
+	"\x0fInstallSnapshot\x12\x1b.raftpb.InstallSnapshotArgs\x1a\x1c.raftpb.InstallSnapshotReplyB4Z2github.com/ayushk-1801/PercolateDB/internal/raftpbb\x06proto3"
 
 var (
 	file_internal_raftpb_raft_proto_rawDescOnce sync.Once

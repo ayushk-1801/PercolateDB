@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ayushk-1801/raft-kv/internal/raft"
-	"github.com/ayushk-1801/raft-kv/internal/raftpb"
+	"github.com/ayushk-1801/PercolateDB/internal/raft"
+	"github.com/ayushk-1801/PercolateDB/internal/raftpb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )

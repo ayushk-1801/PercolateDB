@@ -20,9 +20,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ayushk-1801/raft-kv/internal/raft"
-	"github.com/ayushk-1801/raft-kv/internal/store"
-	"github.com/ayushk-1801/raft-kv/internal/transport"
+	"github.com/ayushk-1801/PercolateDB/internal/raft"
+	"github.com/ayushk-1801/PercolateDB/internal/store"
+	"github.com/ayushk-1801/PercolateDB/internal/transport"
 )
 
 type DiskStorage struct {
