@@ -228,9 +228,9 @@ Deliverables:
 - [x] Add request envelopes containing `format_version`, `command_type`,
   `client_id`, `sequence`, and typed payload bytes. Remove application-level
   `interface{}`/gob dependence from the durable command path.
-- [ ] Persist deduplication results in the state-machine snapshot. Define cache
-  eviction using acknowledged client sessions or bounded retention; never
-  evict solely by map size in a way that permits re-execution.
+- [x] Persist deduplication results in the state-machine snapshot. Bound the
+  durable client-session table with admission control rather than unsafe
+  eviction, so an accepted request cannot be re-executed after a retry.
 - [x] Add checksums and maximum record sizes to WAL records. Distinguish a safely
   truncatable torn tail from corruption in the middle of a log.
 - [x] Make snapshot thresholds configurable by bytes and elapsed time. Create
@@ -241,7 +241,7 @@ Deliverables:
   disabled until their timing model is specified and tested.
 - [x] Pin a supported Go version; add `go test`, `go test -race`, `go vet`,
   lint, protobuf generation, and vulnerability scanning to CI.
-- [ ] Add structured errors rather than panics for recoverable decode/storage
+- [x] Add structured errors rather than panics for recoverable decode/storage
   failures, plus explicit fatal corruption errors at the process boundary.
 
 Gate:
@@ -249,11 +249,12 @@ Gate:
 - [x] `go test ./...`
 - [x] `go test -race ./...`
 - [x] `go vet ./...`
-- [ ] A 3-node raw-KV smoke test survives leader kill, follower restart,
+- [x] A 3-node raw-KV smoke test survives leader kill, follower restart,
   snapshot catch-up, and duplicate client retries with no lost or duplicated
   acknowledged write.
 
-M0 remains in progress until every deliverable and gate above is checked.
+M0 is complete. The next implementation work begins with the M1 reusable-Raft
+hardening scope below.
 
 ### M1 — Harden the reusable Raft subsystem
 
