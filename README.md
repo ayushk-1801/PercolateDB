@@ -41,7 +41,7 @@ The system is designed with a clean separation of concerns:
 ### Installation
 ```bash
 git clone https://github.com/ayushk-1801/PercolateDB.git
-cd raft-kv
+cd PercolateDB
 go mod download
 ```
 
@@ -50,20 +50,31 @@ Start a 3-node cluster locally using the provided main entry point:
 
 **Node 0:**
 ```bash
-go run cmd/node/main.go -id 0 -port 8080 -peers 1:localhost:8081,2:localhost:8082
+go run cmd/node/main.go -id 0 \
+  -client-addr :8080 -raft-addr :9080 -admin-addr :10080 -metrics-addr :11080 \
+  -peers 1:localhost:9081,2:localhost:9082 \
+  -client-peers 1:localhost:8081,2:localhost:8082
 ```
 
 **Node 1:**
 ```bash
-go run cmd/node/main.go -id 1 -port 8081 -peers 0:localhost:8080,2:localhost:8082
+go run cmd/node/main.go -id 1 \
+  -client-addr :8081 -raft-addr :9081 -admin-addr :10081 -metrics-addr :11081 \
+  -peers 0:localhost:9080,2:localhost:9082 \
+  -client-peers 0:localhost:8080,2:localhost:8082
 ```
 
 **Node 2:**
 ```bash
-go run cmd/node/main.go -id 2 -port 8082 -peers 0:localhost:8080,1:localhost:8081
+go run cmd/node/main.go -id 2 \
+  -client-addr :8082 -raft-addr :9082 -admin-addr :10082 -metrics-addr :11082 \
+  -peers 0:localhost:9080,1:localhost:9081 \
+  -client-peers 0:localhost:8080,1:localhost:8081
 ```
 
-*To use gRPC transport, append `-transport grpc` to the commands.*
+The four listen addresses are deliberately separate: client API, Raft traffic,
+admin endpoints (`/healthz`, `/readyz`, `/stats`), and metrics (`/metrics`).
+To use gRPC for Raft traffic, append `-transport grpc` to every node command.
 
 ### Using the Client
 The client automatically handles leader redirects and retries.

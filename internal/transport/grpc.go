@@ -222,7 +222,13 @@ func (gt *GrpcTransport) InstallSnapshot(ctx context.Context, args *raftpb.Insta
 }
 
 func (gt *GrpcTransport) Serve(lis net.Listener) error {
+	return gt.NewServer().Serve(lis)
+}
+
+// NewServer returns a registered gRPC server so callers can control its
+// lifecycle during process shutdown.
+func (gt *GrpcTransport) NewServer() *grpc.Server {
 	s := grpc.NewServer()
 	raftpb.RegisterRaftServer(s, gt)
-	return s.Serve(lis)
+	return s
 }

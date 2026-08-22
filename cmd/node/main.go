@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/gob"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -14,10 +15,12 @@ import (
 	"net/http"
 	"net/rpc"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/ayushk-1801/PercolateDB/internal/raft"
@@ -39,7 +42,7 @@ type diskStateManifest struct {
 	WALFile      string
 }
 
-func NewDiskStorage(nodeID int) *DiskStorage {
+func NewDiskStorage(nodeID int) (*DiskStorage, error) {
 	ds := &DiskStorage{
 		nodeID:       nodeID,
 		walPath:      fmt.Sprintf("node_%d_raft_wal.bin", nodeID),
@@ -57,10 +60,10 @@ func NewDiskStorage(nodeID int) *DiskStorage {
 
 	wal, err := raft.NewWAL(ds.walPath)
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("open raft WAL: %w", err)
 	}
 	ds.wal = wal
-	return ds
+	return ds, nil
 }
 
 func (d *DiskStorage) getFilename(k string) string {
@@ -325,16 +328,48 @@ func (d *DiskStorage) HasData() bool {
 }
 
 type HTTPServer struct {
-	node          *raft.ConsensusModule
-	kv            *store.KVStore
-	port          string
-	peerAddresses map[int]string
-	id            int
+	node                *raft.ConsensusModule
+	kv                  *store.KVStore
+	peerClientAddresses map[int]string
 }
 
 func (s *HTTPServer) handleStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
 	stats := s.node.GetStats()
-	json.NewEncoder(w).Encode(stats)
+	if err := json.NewEncoder(w).Encode(stats); err != nil {
+		log.Printf("encode stats response: %v", err)
+	}
+}
+
+func (s *HTTPServer) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *HTTPServer) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	stats := s.node.GetStats()
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	fmt.Fprint(w, "# HELP percolated_raft_term Current Raft term.\n")
+	fmt.Fprint(w, "# TYPE percolated_raft_term gauge\n")
+	fmt.Fprintf(w, "percolated_raft_term %d\n", stats.Term)
+	fmt.Fprint(w, "# HELP percolated_raft_commit_index Current committed Raft index.\n")
+	fmt.Fprint(w, "# TYPE percolated_raft_commit_index gauge\n")
+	fmt.Fprintf(w, "percolated_raft_commit_index %d\n", stats.CommitIndex)
+	fmt.Fprint(w, "# HELP percolated_raft_last_applied Current applied Raft index.\n")
+	fmt.Fprint(w, "# TYPE percolated_raft_last_applied gauge\n")
+	fmt.Fprintf(w, "percolated_raft_last_applied %d\n", stats.LastApplied)
 }
 
 func (s *HTTPServer) handleKV(w http.ResponseWriter, r *http.Request) {
@@ -347,7 +382,7 @@ func (s *HTTPServer) handleKV(w http.ResponseWriter, r *http.Request) {
 
 	_, _, isLeader, leaderId := s.node.GetState()
 	if !isLeader {
-		leaderAddr, ok := s.peerAddresses[leaderId]
+		leaderAddr, ok := s.peerClientAddresses[leaderId]
 		if !ok {
 			http.Error(w, "Leader unknown", http.StatusServiceUnavailable)
 			return
@@ -419,62 +454,352 @@ func (s *HTTPServer) handleKV(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(fmt.Sprintf("Applied at index %d", index)))
 }
 
-func main() {
-	gob.Register(store.Op{})
-	id := flag.Int("id", -1, "Node ID")
-	port := flag.String("port", "", "Port for HTTP")
-	rpcPort := flag.String("rpc-port", "", "Port for Raft RPC")
-	peersFlag := flag.String("peers", "", "Comma-separated peerID:host:port")
-	transportType := flag.String("transport", "rpc", "rpc or grpc")
-	flag.Parse()
+type nodeConfig struct {
+	id                  int
+	clientAddr          string
+	raftAddr            string
+	adminAddr           string
+	metricsAddr         string
+	raftPeerAddresses   map[int]string
+	clientPeerAddresses map[int]string
+	peerIDs             []int
+	transport           string
+	shutdownTimeout     time.Duration
+}
 
-	if *id == -1 || *port == "" {
-		os.Exit(1)
+type shutdownFunc func(context.Context) error
+
+type nodeRuntime struct {
+	cm            *raft.ConsensusModule
+	publicStops   []shutdownFunc
+	raftStop      shutdownFunc
+	serveErrors   chan error
+	shutdownOnce  sync.Once
+	shutdownError error
+}
+
+func (n *nodeRuntime) shutdown(ctx context.Context) error {
+	n.shutdownOnce.Do(func() {
+		var errs []error
+		for index := len(n.publicStops) - 1; index >= 0; index-- {
+			if err := n.publicStops[index](ctx); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if n.cm != nil {
+			n.cm.Kill()
+		}
+		if n.raftStop != nil {
+			if err := n.raftStop(ctx); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		n.shutdownError = errors.Join(errs...)
+	})
+	return n.shutdownError
+}
+
+func startHTTPService(name, address string, handler http.Handler, serveErrors chan<- error) (shutdownFunc, error) {
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return nil, fmt.Errorf("listen for %s on %s: %w", name, address, err)
 	}
 
-	if *rpcPort == "" {
-		*rpcPort = *port
+	server := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	go func() {
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			reportServeError(serveErrors, fmt.Errorf("%s server: %w", name, err))
+		}
+	}()
+
+	return func(ctx context.Context) error {
+		if err := server.Shutdown(ctx); err != nil {
+			return fmt.Errorf("shutdown %s server: %w", name, err)
+		}
+		return nil
+	}, nil
+}
+
+func startGRPCService(name, address string, grpcTransport *transport.GrpcTransport, serveErrors chan<- error) (shutdownFunc, error) {
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return nil, fmt.Errorf("listen for %s on %s: %w", name, address, err)
 	}
 
-	peerAddresses := make(map[int]string)
-	var peerIds []int
-	if *peersFlag != "" {
-		for _, p := range strings.Split(*peersFlag, ",") {
-			parts := strings.SplitN(p, ":", 2)
-			peerId, _ := strconv.Atoi(parts[0])
-			peerAddresses[peerId] = parts[1]
-			peerIds = append(peerIds, peerId)
+	server := grpcTransport.NewServer()
+	go func() {
+		if err := server.Serve(listener); err != nil {
+			reportServeError(serveErrors, fmt.Errorf("%s server: %w", name, err))
+		}
+	}()
+
+	return func(ctx context.Context) error {
+		done := make(chan struct{})
+		go func() {
+			server.GracefulStop()
+			close(done)
+		}()
+
+		select {
+		case <-done:
+			return nil
+		case <-ctx.Done():
+			server.Stop()
+			return fmt.Errorf("shutdown %s server: %w", name, ctx.Err())
+		}
+	}, nil
+}
+
+func reportServeError(serveErrors chan<- error, err error) {
+	select {
+	case serveErrors <- err:
+	default:
+		log.Printf("server error after shutdown began: %v", err)
+	}
+}
+
+func parsePeerAddresses(raw string) (map[int]string, []int, error) {
+	peers := make(map[int]string)
+	if raw == "" {
+		return peers, nil, nil
+	}
+
+	for _, item := range strings.Split(raw, ",") {
+		parts := strings.SplitN(item, ":", 2)
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			return nil, nil, fmt.Errorf("invalid peer address %q; want nodeID:host:port", item)
+		}
+		peerID, err := strconv.Atoi(parts[0])
+		if err != nil || peerID < 0 {
+			return nil, nil, fmt.Errorf("invalid peer node ID %q", parts[0])
+		}
+		if _, exists := peers[peerID]; exists {
+			return nil, nil, fmt.Errorf("duplicate peer node ID %d", peerID)
+		}
+		if _, err := net.ResolveTCPAddr("tcp", parts[1]); err != nil {
+			return nil, nil, fmt.Errorf("invalid address for peer %d: %w", peerID, err)
+		}
+		peers[peerID] = parts[1]
+	}
+
+	peerIDs := make([]int, 0, len(peers))
+	for peerID := range peers {
+		peerIDs = append(peerIDs, peerID)
+	}
+	return peers, peerIDs, nil
+}
+
+func validateNodeConfig(config nodeConfig) error {
+	if config.id < 0 {
+		return errors.New("node ID must be non-negative")
+	}
+	if config.transport != "rpc" && config.transport != "grpc" {
+		return fmt.Errorf("unsupported transport %q; want rpc or grpc", config.transport)
+	}
+	if config.shutdownTimeout <= 0 {
+		return errors.New("shutdown timeout must be positive")
+	}
+
+	addresses := map[string]string{
+		"client":  config.clientAddr,
+		"raft":    config.raftAddr,
+		"admin":   config.adminAddr,
+		"metrics": config.metricsAddr,
+	}
+	seenAddresses := make(map[string]string)
+	for name, address := range addresses {
+		if address == "" {
+			return fmt.Errorf("%s address is required", name)
+		}
+		if _, err := net.ResolveTCPAddr("tcp", address); err != nil {
+			return fmt.Errorf("invalid %s address %q: %w", name, address, err)
+		}
+		if other, exists := seenAddresses[address]; exists {
+			return fmt.Errorf("%s and %s addresses must be distinct", other, name)
+		}
+		seenAddresses[address] = name
+	}
+
+	for _, peerID := range config.peerIDs {
+		if peerID == config.id {
+			return fmt.Errorf("peer list must not include local node %d", config.id)
+		}
+		if _, ok := config.raftPeerAddresses[peerID]; !ok {
+			return fmt.Errorf("missing Raft address for peer %d", peerID)
+		}
+		if _, ok := config.clientPeerAddresses[peerID]; !ok {
+			return fmt.Errorf("missing client address for peer %d", peerID)
 		}
 	}
+	for peerID := range config.clientPeerAddresses {
+		if _, ok := config.raftPeerAddresses[peerID]; !ok {
+			return fmt.Errorf("client address configured for unknown peer %d", peerID)
+		}
+	}
+	return nil
+}
 
-	var grpcTransporter *transport.GrpcTransport
-	var raftTransporter raft.Transporter
-
-	if *transportType == "grpc" {
-		grpcTransporter = transport.NewGrpcTransport(peerAddresses)
-		raftTransporter = grpcTransporter
-	} else {
-		raftTransporter = transport.NewNetworkTransport(peerAddresses)
+func runNode(ctx context.Context, config nodeConfig) error {
+	runtime, err := newNodeRuntime(config)
+	if err != nil {
+		return err
 	}
 
-	storage := NewDiskStorage(*id)
+	select {
+	case err := <-runtime.serveErrors:
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), config.shutdownTimeout)
+		defer cancel()
+		return errors.Join(err, runtime.shutdown(shutdownCtx))
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), config.shutdownTimeout)
+		defer cancel()
+		return runtime.shutdown(shutdownCtx)
+	}
+}
+
+func newNodeRuntime(config nodeConfig) (*nodeRuntime, error) {
+	if err := validateNodeConfig(config); err != nil {
+		return nil, err
+	}
+
+	var grpcTransport *transport.GrpcTransport
+	var raftTransport raft.Transporter
+	if config.transport == "grpc" {
+		grpcTransport = transport.NewGrpcTransport(config.raftPeerAddresses)
+		raftTransport = grpcTransport
+	} else {
+		raftTransport = transport.NewNetworkTransport(config.raftPeerAddresses)
+	}
+
+	storage, err := NewDiskStorage(config.id)
+	if err != nil {
+		return nil, err
+	}
 	applyCh := make(chan raft.ApplyMsg, 100)
-	cm := raft.NewConsensusModule(*id, peerIds, raftTransporter, storage, applyCh)
+	cm := raft.NewConsensusModule(config.id, config.peerIDs, raftTransport, storage, applyCh)
 	kv := store.NewKVStore(applyCh, cm)
-
-	if *transportType == "grpc" {
-		grpcTransporter.SetCM(cm)
-		lis, _ := net.Listen("tcp", ":"+*rpcPort)
-		go grpcTransporter.Serve(lis)
-	} else {
-		rpcProxy := transport.NewRPCProxy(cm)
-		rpcServer := rpc.NewServer()
-		rpcServer.Register(rpcProxy)
-		rpcServer.HandleHTTP(rpc.DefaultRPCPath, rpc.DefaultDebugPath)
+	runtime := &nodeRuntime{
+		cm:          cm,
+		serveErrors: make(chan error, 4),
 	}
 
-	httpServer := &HTTPServer{node: cm, kv: kv, port: *port, id: *id, peerAddresses: peerAddresses}
-	http.HandleFunc("/kv/", httpServer.handleKV)
-	http.HandleFunc("/stats", httpServer.handleStats)
-	log.Fatal(http.ListenAndServe(":"+*port, nil))
+	shutdownOnError := func(err error) (*nodeRuntime, error) {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), config.shutdownTimeout)
+		defer cancel()
+		return nil, errors.Join(err, runtime.shutdown(shutdownCtx))
+	}
+
+	if config.transport == "grpc" {
+		grpcTransport.SetCM(cm)
+		runtime.raftStop, err = startGRPCService("Raft gRPC", config.raftAddr, grpcTransport, runtime.serveErrors)
+	} else {
+		rpcServer := rpc.NewServer()
+		if err := rpcServer.Register(transport.NewRPCProxy(cm)); err != nil {
+			return shutdownOnError(fmt.Errorf("register Raft RPC service: %w", err))
+		}
+		raftMux := http.NewServeMux()
+		raftMux.Handle(rpc.DefaultRPCPath, rpcServer)
+		runtime.raftStop, err = startHTTPService("Raft RPC", config.raftAddr, raftMux, runtime.serveErrors)
+	}
+	if err != nil {
+		return shutdownOnError(err)
+	}
+
+	httpServer := &HTTPServer{
+		node:                cm,
+		kv:                  kv,
+		peerClientAddresses: config.clientPeerAddresses,
+	}
+	clientMux := http.NewServeMux()
+	clientMux.HandleFunc("/kv/", httpServer.handleKV)
+	clientStop, err := startHTTPService("client", config.clientAddr, clientMux, runtime.serveErrors)
+	if err != nil {
+		return shutdownOnError(err)
+	}
+	runtime.publicStops = append(runtime.publicStops, clientStop)
+
+	adminMux := http.NewServeMux()
+	adminMux.HandleFunc("/stats", httpServer.handleStats)
+	adminMux.HandleFunc("/healthz", httpServer.handleHealth)
+	adminMux.HandleFunc("/readyz", httpServer.handleHealth)
+	adminStop, err := startHTTPService("admin", config.adminAddr, adminMux, runtime.serveErrors)
+	if err != nil {
+		return shutdownOnError(err)
+	}
+	runtime.publicStops = append(runtime.publicStops, adminStop)
+
+	metricsMux := http.NewServeMux()
+	metricsMux.HandleFunc("/metrics", httpServer.handleMetrics)
+	metricsStop, err := startHTTPService("metrics", config.metricsAddr, metricsMux, runtime.serveErrors)
+	if err != nil {
+		return shutdownOnError(err)
+	}
+	runtime.publicStops = append(runtime.publicStops, metricsStop)
+
+	return runtime, nil
+}
+
+func parseNodeConfig() (nodeConfig, error) {
+	id := flag.Int("id", -1, "Node ID")
+	clientAddr := flag.String("client-addr", "", "Client API listen address, for example :8080")
+	raftAddr := flag.String("raft-addr", "", "Raft RPC listen address, for example :9080")
+	adminAddr := flag.String("admin-addr", "", "Admin API listen address, for example :10080")
+	metricsAddr := flag.String("metrics-addr", "", "Metrics listen address, for example :11080")
+	legacyPort := flag.String("port", "", "Deprecated: client API port; use -client-addr")
+	legacyRPCPort := flag.String("rpc-port", "", "Deprecated: Raft RPC port; use -raft-addr")
+	peersFlag := flag.String("peers", "", "Comma-separated Raft peer nodeID:host:port")
+	clientPeersFlag := flag.String("client-peers", "", "Comma-separated client peer nodeID:host:port")
+	transportType := flag.String("transport", "rpc", "Raft transport: rpc or grpc")
+	shutdownTimeout := flag.Duration("shutdown-timeout", 10*time.Second, "Graceful shutdown timeout")
+	flag.Parse()
+
+	if *clientAddr == "" && *legacyPort != "" {
+		*clientAddr = ":" + *legacyPort
+	}
+	if *raftAddr == "" && *legacyRPCPort != "" {
+		*raftAddr = ":" + *legacyRPCPort
+	}
+
+	raftPeers, peerIDs, err := parsePeerAddresses(*peersFlag)
+	if err != nil {
+		return nodeConfig{}, err
+	}
+	clientPeers, _, err := parsePeerAddresses(*clientPeersFlag)
+	if err != nil {
+		return nodeConfig{}, fmt.Errorf("parse client peers: %w", err)
+	}
+
+	config := nodeConfig{
+		id:                  *id,
+		clientAddr:          *clientAddr,
+		raftAddr:            *raftAddr,
+		adminAddr:           *adminAddr,
+		metricsAddr:         *metricsAddr,
+		raftPeerAddresses:   raftPeers,
+		clientPeerAddresses: clientPeers,
+		peerIDs:             peerIDs,
+		transport:           *transportType,
+		shutdownTimeout:     *shutdownTimeout,
+	}
+	return config, validateNodeConfig(config)
+}
+
+func main() {
+	gob.Register(store.Op{})
+	config, err := parseNodeConfig()
+	if err != nil {
+		log.Printf("invalid node configuration: %v", err)
+		os.Exit(2)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := runNode(ctx, config); err != nil {
+		log.Printf("node stopped with error: %v", err)
+		os.Exit(1)
+	}
 }
