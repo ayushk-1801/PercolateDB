@@ -350,6 +350,11 @@ func (s *HTTPServer) handleMetrics(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HTTPServer) handleKV(w http.ResponseWriter, r *http.Request) {
+	if err := s.kv.FatalError(); err != nil {
+		http.Error(w, fmt.Sprintf("state machine unavailable: %v", err), http.StatusServiceUnavailable)
+		return
+	}
+
 	parts := strings.Split(r.URL.Path, "/")
 	if len(parts) < 3 {
 		http.Error(w, "Invalid path", http.StatusBadRequest)
@@ -441,6 +446,10 @@ func (s *HTTPServer) handleKV(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		http.Error(w, err.Error(), http.StatusGatewayTimeout)
+		return
+	}
+	if result.Code == "CLIENT_SESSION_LIMIT" {
+		http.Error(w, result.Code, http.StatusTooManyRequests)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
@@ -679,6 +688,11 @@ func newNodeRuntime(config nodeConfig) (*nodeRuntime, error) {
 		cm:          cm,
 		serveErrors: make(chan error, 4),
 	}
+	go func() {
+		if err := <-kv.FatalErrors(); err != nil {
+			reportServeError(runtime.serveErrors, fmt.Errorf("state machine corruption: %w", err))
+		}
+	}()
 
 	shutdownOnError := func(err error) (*nodeRuntime, error) {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), config.shutdownTimeout)

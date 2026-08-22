@@ -72,6 +72,8 @@ type KVStore struct {
 	lastSnapshotAt            time.Time
 	bytesAppliedSinceSnapshot int64
 	applyCond                 *sync.Cond
+	fatalErr                  error
+	fatalCh                   chan error
 }
 
 func NewKVStore(applyCh <-chan raft.ApplyMsg, node Snapshotter) *KVStore {
@@ -90,6 +92,7 @@ func NewKVStoreWithConfig(applyCh <-chan raft.ApplyMsg, node Snapshotter, config
 		node:           node,
 		config:         config,
 		lastSnapshotAt: time.Now(),
+		fatalCh:        make(chan error, 1),
 	}
 	kv.applyCond = sync.NewCond(&kv.mu)
 	go kv.readApplyCh()
@@ -131,14 +134,46 @@ func encodeSnapshot(state snapshotState) []byte {
 	return buf.Bytes()
 }
 
-func (kv *KVStore) RestoreFromSnapshot(data []byte) {
+func (kv *KVStore) RestoreFromSnapshot(data []byte) error {
 	state, err := decodeSnapshot(data)
 	if err != nil {
-		panic(err)
+		return err
 	}
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
 	kv.restoreFromSnapshotLocked(state)
+	return nil
+}
+
+// FatalErrors reports corruption discovered while applying replicated data.
+// A caller at the process boundary must stop serving once it receives an
+// error: continuing with a state machine that no longer matches the log would
+// be unsafe.
+func (kv *KVStore) FatalErrors() <-chan error {
+	return kv.fatalCh
+}
+
+// FatalError returns the first unrecoverable state-machine error, if any.
+func (kv *KVStore) FatalError() error {
+	kv.mu.RLock()
+	defer kv.mu.RUnlock()
+	return kv.fatalErr
+}
+
+func (kv *KVStore) fail(err error) {
+	kv.mu.Lock()
+	if kv.fatalErr != nil {
+		kv.mu.Unlock()
+		return
+	}
+	kv.fatalErr = err
+	kv.applyCond.Broadcast()
+	kv.mu.Unlock()
+
+	select {
+	case kv.fatalCh <- err:
+	default:
+	}
 }
 
 func decodeSnapshot(data []byte) (snapshotState, error) {
@@ -239,7 +274,8 @@ func (kv *KVStore) readApplyCh() {
 			if len(msg.Data) > 0 {
 				state, err := decodeSnapshot(msg.Data)
 				if err != nil {
-					panic(err)
+					kv.fail(fmt.Errorf("decode snapshot at index %d: %w", msg.CommandIndex, err))
+					return
 				}
 				kv.mu.Lock()
 				kv.restoreFromSnapshotLocked(state)
@@ -260,7 +296,8 @@ func (kv *KVStore) readApplyCh() {
 
 		mutation, err := command.DecodeMutation(msg.Command)
 		if err != nil {
-			panic(fmt.Errorf("decode replicated command at index %d: %w", msg.CommandIndex, err))
+			kv.fail(fmt.Errorf("decode replicated command at index %d: %w", msg.CommandIndex, err))
+			return
 		}
 
 		var snapshot *snapshotState
@@ -292,7 +329,11 @@ func (kv *KVStore) WaitForMutationResult(ctx context.Context, index int) (Mutati
 		kv.mu.RLock()
 		result, found := kv.results[index]
 		applied := kv.lastApplied >= index
+		fatalErr := kv.fatalErr
 		kv.mu.RUnlock()
+		if fatalErr != nil {
+			return MutationResult{}, fmt.Errorf("state machine failed: %w", fatalErr)
+		}
 		if found {
 			return result, nil
 		}
@@ -311,7 +352,7 @@ func (kv *KVStore) WaitForMutationResult(ctx context.Context, index int) (Mutati
 func (kv *KVStore) WaitForApply(index int) {
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
-	for kv.lastApplied < index {
+	for kv.lastApplied < index && kv.fatalErr == nil {
 		kv.applyCond.Wait()
 	}
 }
@@ -323,7 +364,11 @@ func (kv *KVStore) WaitForApplyContext(ctx context.Context, index int) error {
 	for {
 		kv.mu.RLock()
 		applied := kv.lastApplied
+		fatalErr := kv.fatalErr
 		kv.mu.RUnlock()
+		if fatalErr != nil {
+			return fmt.Errorf("state machine failed: %w", fatalErr)
+		}
 		if applied >= index {
 			return nil
 		}

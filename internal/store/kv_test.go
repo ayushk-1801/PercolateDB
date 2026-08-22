@@ -89,7 +89,9 @@ func TestApplyPutDeleteAndSnapshotRestore(t *testing.T) {
 	restoredApplyCh := make(chan raft.ApplyMsg)
 	restored := NewKVStore(restoredApplyCh, nil)
 	t.Cleanup(func() { close(restoredApplyCh) })
-	restored.RestoreFromSnapshot(kv.Snapshot())
+	if err := restored.RestoreFromSnapshot(kv.Snapshot()); err != nil {
+		t.Fatalf("restore snapshot: %v", err)
+	}
 	if value, ok := restored.Get("b"); !ok || value != "two" {
 		t.Fatalf("restored Get(b) = %q, %v; want %q, true", value, ok, "two")
 	}
@@ -252,7 +254,9 @@ func TestDuplicateMutationDoesNotReexecuteAfterSnapshotRestore(t *testing.T) {
 	restoredCh := make(chan raft.ApplyMsg, 1)
 	restored := NewKVStore(restoredCh, nil)
 	t.Cleanup(func() { close(restoredCh) })
-	restored.RestoreFromSnapshot(snapshot)
+	if err := restored.RestoreFromSnapshot(snapshot); err != nil {
+		t.Fatalf("restore snapshot: %v", err)
+	}
 	restoredCh <- raft.ApplyMsg{
 		CommandValid: true,
 		CommandIndex: 1,
@@ -319,8 +323,39 @@ func TestRestoreLegacySnapshot(t *testing.T) {
 	applyCh := make(chan raft.ApplyMsg)
 	kv := NewKVStore(applyCh, nil)
 	t.Cleanup(func() { close(applyCh) })
-	kv.RestoreFromSnapshot(data.Bytes())
+	if err := kv.RestoreFromSnapshot(data.Bytes()); err != nil {
+		t.Fatalf("restore legacy snapshot: %v", err)
+	}
 	if value, ok := kv.Get("legacy"); !ok || value != "value" {
 		t.Fatalf("Get(legacy) = %q, %v; want %q, true", value, ok, "value")
+	}
+}
+
+func TestRestoreInvalidSnapshotReturnsError(t *testing.T) {
+	kv := NewKVStore(make(chan raft.ApplyMsg), nil)
+	if err := kv.RestoreFromSnapshot([]byte("not a snapshot")); err == nil {
+		t.Fatal("RestoreFromSnapshot accepted malformed data")
+	}
+}
+
+func TestMalformedReplicatedCommandReportsFatalError(t *testing.T) {
+	applyCh := make(chan raft.ApplyMsg, 1)
+	kv := NewKVStore(applyCh, nil)
+	t.Cleanup(func() { close(applyCh) })
+	applyCh <- raft.ApplyMsg{CommandValid: true, CommandIndex: 1, Command: []byte("not a command")}
+
+	select {
+	case err := <-kv.FatalErrors():
+		if err == nil {
+			t.Fatal("fatal error was nil")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("malformed replicated command did not report a fatal error")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := kv.WaitForApplyContext(ctx, 1); err == nil {
+		t.Fatal("wait succeeded after state-machine failure")
 	}
 }
