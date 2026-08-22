@@ -128,6 +128,47 @@ func TestSnapshotAtApplyThresholdDoesNotDeadlock(t *testing.T) {
 	}
 }
 
+func TestSnapshotPolicyByBytesAndInterval(t *testing.T) {
+	t.Run("bytes", func(t *testing.T) {
+		applyCh := make(chan raft.ApplyMsg, 1)
+		snapshotter := newRecordingSnapshotter()
+		kv := NewKVStoreWithConfig(applyCh, snapshotter, Config{SnapshotEveryBytes: 1})
+		t.Cleanup(func() { close(applyCh) })
+
+		applyCh <- raft.ApplyMsg{CommandValid: true, CommandIndex: 1, Command: encodeMutation(t, 1, 1, command.Put, "key", "value")}
+		waitForApply(t, kv, 1)
+		select {
+		case snapshot := <-snapshotter.snapshots:
+			if snapshot.index != 1 {
+				t.Fatalf("snapshot index = %d; want 1", snapshot.index)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("byte threshold did not create a snapshot")
+		}
+	})
+
+	t.Run("interval", func(t *testing.T) {
+		applyCh := make(chan raft.ApplyMsg, 1)
+		snapshotter := newRecordingSnapshotter()
+		kv := NewKVStoreWithConfig(applyCh, snapshotter, Config{SnapshotInterval: time.Hour})
+		t.Cleanup(func() { close(applyCh) })
+		kv.mu.Lock()
+		kv.lastSnapshotAt = time.Now().Add(-time.Hour)
+		kv.mu.Unlock()
+
+		applyCh <- raft.ApplyMsg{CommandValid: true, CommandIndex: 1, Command: encodeMutation(t, 1, 1, command.Put, "key", "value")}
+		waitForApply(t, kv, 1)
+		select {
+		case snapshot := <-snapshotter.snapshots:
+			if snapshot.index != 1 {
+				t.Fatalf("snapshot index = %d; want 1", snapshot.index)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("interval threshold did not create a snapshot")
+		}
+	})
+}
+
 func TestApplySnapshotMessageReplacesState(t *testing.T) {
 	applyCh := make(chan raft.ApplyMsg, 2)
 	kv := NewKVStore(applyCh, nil)

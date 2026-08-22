@@ -16,6 +16,18 @@ const snapshotVersion uint8 = 1
 
 const maxAppliedResults = 1024
 
+// Config controls state-machine snapshot creation. A zero value disables an
+// individual threshold; at least one threshold should normally be configured.
+type Config struct {
+	SnapshotEveryEntries int
+	SnapshotEveryBytes   int64
+	SnapshotInterval     time.Duration
+}
+
+func DefaultConfig() Config {
+	return Config{SnapshotEveryEntries: 100}
+}
+
 type dedupEntry struct {
 	LastSequence uint64
 	LastResult   MutationResult
@@ -46,18 +58,28 @@ type KVStore struct {
 
 	applyCh <-chan raft.ApplyMsg
 	node    Snapshotter
+	config  Config
 
-	lastApplied int
-	applyCond   *sync.Cond
+	lastApplied               int
+	lastSnapshotIndex         int
+	lastSnapshotAt            time.Time
+	bytesAppliedSinceSnapshot int64
+	applyCond                 *sync.Cond
 }
 
 func NewKVStore(applyCh <-chan raft.ApplyMsg, node Snapshotter) *KVStore {
+	return NewKVStoreWithConfig(applyCh, node, DefaultConfig())
+}
+
+func NewKVStoreWithConfig(applyCh <-chan raft.ApplyMsg, node Snapshotter, config Config) *KVStore {
 	kv := &KVStore{
-		db:      make(map[string]string),
-		dedup:   make(map[uint64]dedupEntry),
-		results: make(map[int]MutationResult),
-		applyCh: applyCh,
-		node:    node,
+		db:             make(map[string]string),
+		dedup:          make(map[uint64]dedupEntry),
+		results:        make(map[int]MutationResult),
+		applyCh:        applyCh,
+		node:           node,
+		config:         config,
+		lastSnapshotAt: time.Now(),
 	}
 	kv.applyCond = sync.NewCond(&kv.mu)
 	go kv.readApplyCh()
@@ -66,21 +88,33 @@ func NewKVStore(applyCh <-chan raft.ApplyMsg, node Snapshotter) *KVStore {
 
 func (kv *KVStore) Snapshot() []byte {
 	kv.mu.RLock()
-	defer kv.mu.RUnlock()
-	return kv.snapshotLocked()
+	state := kv.copySnapshotStateLocked()
+	kv.mu.RUnlock()
+	return encodeSnapshot(state)
 }
 
-// snapshotLocked serializes the state while the caller holds kv.mu for either
-// reading or writing. Keeping lock ownership explicit avoids recursively
-// acquiring sync.RWMutex from the apply loop.
-func (kv *KVStore) snapshotLocked() []byte {
+// copySnapshotStateLocked creates an immutable point-in-time copy while the
+// caller holds kv.mu. Encoding happens after the lock is released so slow
+// serialization cannot delay reads or application of new commands.
+func (kv *KVStore) copySnapshotStateLocked() snapshotState {
+	db := make(map[string]string, len(kv.db))
+	for key, value := range kv.db {
+		db[key] = value
+	}
+	dedup := make(map[uint64]dedupEntry, len(kv.dedup))
+	for clientID, entry := range kv.dedup {
+		dedup[clientID] = entry
+	}
+	return snapshotState{
+		Version: snapshotVersion,
+		DB:      db,
+		Dedup:   dedup,
+	}
+}
+
+func encodeSnapshot(state snapshotState) []byte {
 	var buf bytes.Buffer
 	enc := gob.NewEncoder(&buf)
-	state := snapshotState{
-		Version: snapshotVersion,
-		DB:      kv.db,
-		Dedup:   kv.dedup,
-	}
 	if err := enc.Encode(state); err != nil {
 		panic(err)
 	}
@@ -163,6 +197,28 @@ func (kv *KVStore) recordResultLocked(index int, result MutationResult) {
 	}
 }
 
+func (kv *KVStore) snapshotDueLocked(index int) bool {
+	if kv.node == nil {
+		return false
+	}
+	if kv.config.SnapshotEveryEntries > 0 && index-kv.lastSnapshotIndex >= kv.config.SnapshotEveryEntries {
+		return true
+	}
+	if kv.config.SnapshotEveryBytes > 0 && kv.bytesAppliedSinceSnapshot >= kv.config.SnapshotEveryBytes {
+		return true
+	}
+	if kv.config.SnapshotInterval > 0 && time.Since(kv.lastSnapshotAt) >= kv.config.SnapshotInterval {
+		return true
+	}
+	return false
+}
+
+func (kv *KVStore) recordSnapshotLocked(index int) {
+	kv.lastSnapshotIndex = index
+	kv.lastSnapshotAt = time.Now()
+	kv.bytesAppliedSinceSnapshot = 0
+}
+
 func (kv *KVStore) readApplyCh() {
 	for msg := range kv.applyCh {
 		if !msg.CommandValid {
@@ -174,6 +230,9 @@ func (kv *KVStore) readApplyCh() {
 				kv.mu.Lock()
 				kv.restoreFromSnapshotLocked(state)
 				kv.lastApplied = msg.CommandIndex
+				kv.lastSnapshotIndex = msg.CommandIndex
+				kv.lastSnapshotAt = time.Now()
+				kv.bytesAppliedSinceSnapshot = 0
 				kv.applyCond.Broadcast()
 				kv.mu.Unlock()
 			}
@@ -185,20 +244,23 @@ func (kv *KVStore) readApplyCh() {
 			panic(fmt.Errorf("decode replicated command at index %d: %w", msg.CommandIndex, err))
 		}
 
-		var snapshotData []byte
+		var snapshot *snapshotState
 		kv.mu.Lock()
 		result := kv.applyMutationLocked(mutation)
 		kv.recordResultLocked(msg.CommandIndex, result)
 		kv.lastApplied = msg.CommandIndex
+		kv.bytesAppliedSinceSnapshot += int64(len(msg.Command))
 		kv.applyCond.Broadcast()
 
-		if msg.CommandIndex%100 == 0 && kv.node != nil {
-			snapshotData = kv.snapshotLocked()
+		if kv.snapshotDueLocked(msg.CommandIndex) {
+			state := kv.copySnapshotStateLocked()
+			snapshot = &state
+			kv.recordSnapshotLocked(msg.CommandIndex)
 		}
 		kv.mu.Unlock()
 
-		if snapshotData != nil {
-			kv.node.Snapshot(msg.CommandIndex, snapshotData)
+		if snapshot != nil {
+			kv.node.Snapshot(msg.CommandIndex, encodeSnapshot(*snapshot))
 		}
 	}
 }
