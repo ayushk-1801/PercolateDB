@@ -202,6 +202,10 @@ func TestDuplicateMutationDoesNotReexecuteAfterSnapshotRestore(t *testing.T) {
 	first := encodeMutation(t, 99, 1, command.Put, "key", "first")
 	applyCh <- raft.ApplyMsg{CommandValid: true, CommandIndex: 1, Command: first}
 	waitForApply(t, kv, 1)
+	firstResult, err := kv.WaitForMutationResult(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("wait for first result: %v", err)
+	}
 	snapshot := kv.Snapshot()
 
 	restoredCh := make(chan raft.ApplyMsg, 1)
@@ -214,6 +218,13 @@ func TestDuplicateMutationDoesNotReexecuteAfterSnapshotRestore(t *testing.T) {
 		Command:      encodeMutation(t, 99, 1, command.Put, "key", "duplicate"),
 	}
 	waitForApply(t, restored, 1)
+	duplicateResult, err := restored.WaitForMutationResult(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("wait for duplicate result: %v", err)
+	}
+	if duplicateResult != firstResult {
+		t.Fatalf("duplicate result = %#v; want cached %#v", duplicateResult, firstResult)
+	}
 
 	if value, ok := restored.Get("key"); !ok || value != "first" {
 		t.Fatalf("Get(key) = %q, %v; want %q, true", value, ok, "first")

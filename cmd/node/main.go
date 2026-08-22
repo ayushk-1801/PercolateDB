@@ -474,7 +474,8 @@ func (s *HTTPServer) handleKV(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	if err := s.kv.WaitForApplyContext(ctx, index); err != nil {
+	result, err := s.kv.WaitForMutationResult(ctx, index)
+	if err != nil {
 		_, _, isLeader, _ := s.node.GetState()
 		if !isLeader {
 			http.Error(w, "Leadership lost before apply", http.StatusServiceUnavailable)
@@ -484,7 +485,7 @@ func (s *HTTPServer) handleKV(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(fmt.Sprintf("Applied at index %d", index)))
+	w.Write([]byte(result.Code))
 }
 
 type nodeConfig struct {

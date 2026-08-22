@@ -14,8 +14,18 @@ import (
 
 const snapshotVersion uint8 = 1
 
+const maxAppliedResults = 1024
+
 type dedupEntry struct {
 	LastSequence uint64
+	LastResult   MutationResult
+}
+
+// MutationResult is the stable state-machine outcome returned for an applied
+// mutation. Retried requests receive the cached result of their original
+// mutation instead of executing the mutation again.
+type MutationResult struct {
+	Code string
 }
 
 type snapshotState struct {
@@ -29,9 +39,10 @@ type Snapshotter interface {
 }
 
 type KVStore struct {
-	mu    sync.RWMutex
-	db    map[string]string
-	dedup map[uint64]dedupEntry
+	mu      sync.RWMutex
+	db      map[string]string
+	dedup   map[uint64]dedupEntry
+	results map[int]MutationResult
 
 	applyCh <-chan raft.ApplyMsg
 	node    Snapshotter
@@ -44,6 +55,7 @@ func NewKVStore(applyCh <-chan raft.ApplyMsg, node Snapshotter) *KVStore {
 	kv := &KVStore{
 		db:      make(map[string]string),
 		dedup:   make(map[uint64]dedupEntry),
+		results: make(map[int]MutationResult),
 		applyCh: applyCh,
 		node:    node,
 	}
@@ -116,11 +128,12 @@ func decodeSnapshot(data []byte) (snapshotState, error) {
 func (kv *KVStore) restoreFromSnapshotLocked(state snapshotState) {
 	kv.db = state.DB
 	kv.dedup = state.Dedup
+	kv.results = make(map[int]MutationResult)
 }
 
-func (kv *KVStore) applyMutationLocked(mutation command.Mutation) {
+func (kv *KVStore) applyMutationLocked(mutation command.Mutation) MutationResult {
 	if entry, found := kv.dedup[mutation.ClientID]; found && mutation.Sequence <= entry.LastSequence {
-		return
+		return entry.LastResult
 	}
 
 	switch mutation.Operation {
@@ -129,7 +142,25 @@ func (kv *KVStore) applyMutationLocked(mutation command.Mutation) {
 	case command.Delete:
 		delete(kv.db, mutation.Key)
 	}
-	kv.dedup[mutation.ClientID] = dedupEntry{LastSequence: mutation.Sequence}
+	result := MutationResult{Code: "APPLIED"}
+	kv.dedup[mutation.ClientID] = dedupEntry{
+		LastSequence: mutation.Sequence,
+		LastResult:   result,
+	}
+	return result
+}
+
+func (kv *KVStore) recordResultLocked(index int, result MutationResult) {
+	kv.results[index] = result
+	if len(kv.results) <= maxAppliedResults {
+		return
+	}
+	cutoff := index - maxAppliedResults
+	for appliedIndex := range kv.results {
+		if appliedIndex <= cutoff {
+			delete(kv.results, appliedIndex)
+		}
+	}
 }
 
 func (kv *KVStore) readApplyCh() {
@@ -156,7 +187,8 @@ func (kv *KVStore) readApplyCh() {
 
 		var snapshotData []byte
 		kv.mu.Lock()
-		kv.applyMutationLocked(mutation)
+		result := kv.applyMutationLocked(mutation)
+		kv.recordResultLocked(msg.CommandIndex, result)
 		kv.lastApplied = msg.CommandIndex
 		kv.applyCond.Broadcast()
 
@@ -167,6 +199,30 @@ func (kv *KVStore) readApplyCh() {
 
 		if snapshotData != nil {
 			kv.node.Snapshot(msg.CommandIndex, snapshotData)
+		}
+	}
+}
+
+func (kv *KVStore) WaitForMutationResult(ctx context.Context, index int) (MutationResult, error) {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		kv.mu.RLock()
+		result, found := kv.results[index]
+		applied := kv.lastApplied >= index
+		kv.mu.RUnlock()
+		if found {
+			return result, nil
+		}
+		if applied {
+			return MutationResult{}, fmt.Errorf("mutation result for applied index %d is unavailable", index)
+		}
+
+		select {
+		case <-ctx.Done():
+			return MutationResult{}, fmt.Errorf("mutation result wait canceled: %w", ctx.Err())
+		case <-ticker.C:
 		}
 	}
 }
