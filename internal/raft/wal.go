@@ -2,9 +2,18 @@ package raft
 
 import (
 	"encoding/binary"
+	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"sync"
+)
+
+const (
+	walRecordMagic uint32 = 0x50444231 // "PDB1"
+
+	// MaxWALRecordSize bounds memory allocation when recovering a corrupt WAL.
+	MaxWALRecordSize uint32 = 64 << 20
 )
 
 // WAL handles append-only log persistence with fsync support.
@@ -22,19 +31,30 @@ func NewWAL(path string) (*WAL, error) {
 	return &WAL{f: f, path: path}, nil
 }
 
-func (w *WAL) AppendLog(entry []byte) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+// WriteWALRecord writes a checksummed version-1 WAL record. Legacy records
+// remain readable, but all newly persisted records use this format.
+func WriteWALRecord(writer io.Writer, entry []byte) error {
+	if uint64(len(entry)) > uint64(MaxWALRecordSize) {
+		return fmt.Errorf("WAL record is %d bytes; maximum is %d", len(entry), MaxWALRecordSize)
+	}
 
-	var sz [4]byte
-	binary.BigEndian.PutUint32(sz[:], uint32(len(entry)))
-	if _, err := w.f.Write(sz[:]); err != nil {
+	var header [12]byte
+	binary.BigEndian.PutUint32(header[0:4], walRecordMagic)
+	binary.BigEndian.PutUint32(header[4:8], uint32(len(entry)))
+	binary.BigEndian.PutUint32(header[8:12], crc32.ChecksumIEEE(entry))
+	if _, err := writer.Write(header[:]); err != nil {
 		return err
 	}
-	if _, err := w.f.Write(entry); err != nil {
+	if _, err := writer.Write(entry); err != nil {
 		return err
 	}
 	return nil
+}
+
+func (w *WAL) AppendLog(entry []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return WriteWALRecord(w.f, entry)
 }
 
 func (w *WAL) Sync() error {
@@ -63,36 +83,111 @@ func (w *WAL) ReadLogRange(start, end int) ([][]byte, error) {
 func (w *WAL) Load() ([][]byte, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return loadAndRepairWAL(w.f)
+}
 
-	if _, err := w.f.Seek(0, 0); err != nil {
+// LoadWALFile reads a WAL at path and removes only a torn final record. A
+// checksum mismatch or invalid complete record is returned as corruption.
+func LoadWALFile(path string) ([][]byte, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0644)
+	if err != nil {
 		return nil, err
 	}
-	var entries [][]byte
+	defer f.Close()
+	return loadAndRepairWAL(f)
+}
+
+type walLoadResult struct {
+	entries    [][]byte
+	validBytes int64
+	tornTail   bool
+}
+
+func loadAndRepairWAL(file *os.File) ([][]byte, error) {
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	result, err := readWALRecords(file)
+	if err != nil {
+		return nil, err
+	}
+	if result.tornTail {
+		if err := file.Truncate(result.validBytes); err != nil {
+			return nil, fmt.Errorf("truncate torn WAL tail: %w", err)
+		}
+		if err := file.Sync(); err != nil {
+			return nil, fmt.Errorf("sync repaired WAL: %w", err)
+		}
+	}
+	if _, err := file.Seek(0, io.SeekEnd); err != nil {
+		return nil, err
+	}
+	return result.entries, nil
+}
+
+func readWALRecords(reader io.Reader) (walLoadResult, error) {
+	var result walLoadResult
+	var offset int64
+
 	for {
-		var sz [4]byte
-		if _, err := io.ReadFull(w.f, sz[:]); err != nil {
-			if err == io.EOF {
-				break
+		recordStart := offset
+		var prefix [4]byte
+		n, err := io.ReadFull(reader, prefix[:])
+		offset += int64(n)
+		if err != nil {
+			switch err {
+			case io.EOF:
+				return result, nil
+			case io.ErrUnexpectedEOF:
+				result.tornTail = true
+				result.validBytes = recordStart
+				return result, nil
+			default:
+				return walLoadResult{}, err
 			}
-			if err == io.ErrUnexpectedEOF {
-				break
-			}
-			return nil, err
 		}
-		length := binary.BigEndian.Uint32(sz[:])
+
+		lengthField := binary.BigEndian.Uint32(prefix[:])
+		length := lengthField
+		var expectedChecksum uint32
+		checksummed := lengthField == walRecordMagic
+		if checksummed {
+			var header [8]byte
+			n, err := io.ReadFull(reader, header[:])
+			offset += int64(n)
+			if err != nil {
+				if err == io.EOF || err == io.ErrUnexpectedEOF {
+					result.tornTail = true
+					result.validBytes = recordStart
+					return result, nil
+				}
+				return walLoadResult{}, err
+			}
+			length = binary.BigEndian.Uint32(header[0:4])
+			expectedChecksum = binary.BigEndian.Uint32(header[4:8])
+		}
+		if length > MaxWALRecordSize {
+			return walLoadResult{}, fmt.Errorf("WAL record at byte %d is %d bytes; maximum is %d", recordStart, length, MaxWALRecordSize)
+		}
+
 		data := make([]byte, length)
-		if _, err := io.ReadFull(w.f, data); err != nil {
+		n, err = io.ReadFull(reader, data)
+		offset += int64(n)
+		if err != nil {
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				break
+				result.tornTail = true
+				result.validBytes = recordStart
+				return result, nil
 			}
-			return nil, err
+			return walLoadResult{}, err
 		}
-		entries = append(entries, data)
+		if checksummed && crc32.ChecksumIEEE(data) != expectedChecksum {
+			return walLoadResult{}, fmt.Errorf("WAL checksum mismatch at byte %d", recordStart)
+		}
+
+		result.entries = append(result.entries, data)
+		result.validBytes = offset
 	}
-	if _, err := w.f.Seek(0, io.SeekEnd); err != nil {
-		return nil, err
-	}
-	return entries, nil
 }
 
 func (w *WAL) ClearLog() error {

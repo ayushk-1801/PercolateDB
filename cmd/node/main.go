@@ -3,13 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/gob"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -126,13 +124,7 @@ func writeWALFile(path string, entries [][]byte) error {
 		return err
 	}
 	for _, entry := range entries {
-		var sz [4]byte
-		binary.BigEndian.PutUint32(sz[:], uint32(len(entry)))
-		if _, err := f.Write(sz[:]); err != nil {
-			f.Close()
-			return err
-		}
-		if _, err := f.Write(entry); err != nil {
+		if err := raft.WriteWALRecord(f, entry); err != nil {
 			f.Close()
 			return err
 		}
@@ -156,40 +148,7 @@ func writeWALFile(path string, entries [][]byte) error {
 }
 
 func loadWALFile(path string) ([][]byte, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0644)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	if _, err := f.Seek(0, 0); err != nil {
-		return nil, err
-	}
-
-	var entries [][]byte
-	for {
-		var sz [4]byte
-		if _, err := io.ReadFull(f, sz[:]); err != nil {
-			if err == io.EOF {
-				break
-			}
-			if err == io.ErrUnexpectedEOF {
-				break
-			}
-			return nil, err
-		}
-		length := binary.BigEndian.Uint32(sz[:])
-		data := make([]byte, length)
-		if _, err := io.ReadFull(f, data); err != nil {
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				break
-			}
-			return nil, err
-		}
-		entries = append(entries, data)
-	}
-
-	return entries, nil
+	return raft.LoadWALFile(path)
 }
 
 func (d *DiskStorage) readManifest() (diskStateManifest, bool) {
