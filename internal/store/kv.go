@@ -16,16 +16,23 @@ const snapshotVersion uint8 = 1
 
 const maxAppliedResults = 1024
 
+// DefaultMaxClientSessions bounds the durable deduplication table. Sessions
+// are never evicted implicitly: when full, a new client is rejected before its
+// mutation can execute. This preserves at-most-once execution for every
+// accepted client session.
+const DefaultMaxClientSessions = 100_000
+
 // Config controls state-machine snapshot creation. A zero value disables an
 // individual threshold; at least one threshold should normally be configured.
 type Config struct {
 	SnapshotEveryEntries int
 	SnapshotEveryBytes   int64
 	SnapshotInterval     time.Duration
+	MaxClientSessions    int
 }
 
 func DefaultConfig() Config {
-	return Config{SnapshotEveryEntries: 100}
+	return Config{SnapshotEveryEntries: 100, MaxClientSessions: DefaultMaxClientSessions}
 }
 
 type dedupEntry struct {
@@ -72,6 +79,9 @@ func NewKVStore(applyCh <-chan raft.ApplyMsg, node Snapshotter) *KVStore {
 }
 
 func NewKVStoreWithConfig(applyCh <-chan raft.ApplyMsg, node Snapshotter, config Config) *KVStore {
+	if config.MaxClientSessions == 0 {
+		config.MaxClientSessions = DefaultMaxClientSessions
+	}
 	kv := &KVStore{
 		db:             make(map[string]string),
 		dedup:          make(map[uint64]dedupEntry),
@@ -166,8 +176,12 @@ func (kv *KVStore) restoreFromSnapshotLocked(state snapshotState) {
 }
 
 func (kv *KVStore) applyMutationLocked(mutation command.Mutation) MutationResult {
-	if entry, found := kv.dedup[mutation.ClientID]; found && mutation.Sequence <= entry.LastSequence {
-		return entry.LastResult
+	if entry, found := kv.dedup[mutation.ClientID]; found {
+		if mutation.Sequence <= entry.LastSequence {
+			return entry.LastResult
+		}
+	} else if kv.config.MaxClientSessions > 0 && len(kv.dedup) >= kv.config.MaxClientSessions {
+		return MutationResult{Code: "CLIENT_SESSION_LIMIT"}
 	}
 
 	switch mutation.Operation {

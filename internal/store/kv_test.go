@@ -272,6 +272,44 @@ func TestDuplicateMutationDoesNotReexecuteAfterSnapshotRestore(t *testing.T) {
 	}
 }
 
+func TestClientSessionLimitPreservesAcceptedDeduplicationState(t *testing.T) {
+	applyCh := make(chan raft.ApplyMsg, 3)
+	kv := NewKVStoreWithConfig(applyCh, nil, Config{MaxClientSessions: 1})
+	t.Cleanup(func() { close(applyCh) })
+
+	applyCh <- raft.ApplyMsg{CommandValid: true, CommandIndex: 1, Command: encodeMutation(t, 1, 1, command.Put, "accepted", "first")}
+	applyCh <- raft.ApplyMsg{CommandValid: true, CommandIndex: 2, Command: encodeMutation(t, 2, 1, command.Put, "rejected", "value")}
+	applyCh <- raft.ApplyMsg{CommandValid: true, CommandIndex: 3, Command: encodeMutation(t, 1, 1, command.Put, "accepted", "duplicate")}
+	waitForApply(t, kv, 3)
+
+	rejected, err := kv.WaitForMutationResult(context.Background(), 2)
+	if err != nil {
+		t.Fatalf("wait for rejected result: %v", err)
+	}
+	if rejected.Code != "CLIENT_SESSION_LIMIT" {
+		t.Fatalf("rejected result = %#v; want CLIENT_SESSION_LIMIT", rejected)
+	}
+	if _, ok := kv.Get("rejected"); ok {
+		t.Fatal("rejected client mutation changed state")
+	}
+	if value, ok := kv.Get("accepted"); !ok || value != "first" {
+		t.Fatalf("accepted duplicate changed state to %q, %v", value, ok)
+	}
+
+	// The capacity policy also survives a snapshot; it must not turn a retry
+	// into a fresh mutation after restore.
+	snapshot := kv.Snapshot()
+	restoredCh := make(chan raft.ApplyMsg, 1)
+	restored := NewKVStoreWithConfig(restoredCh, nil, Config{MaxClientSessions: 1})
+	t.Cleanup(func() { close(restoredCh) })
+	restored.RestoreFromSnapshot(snapshot)
+	restoredCh <- raft.ApplyMsg{CommandValid: true, CommandIndex: 1, Command: encodeMutation(t, 1, 1, command.Put, "accepted", "after-restore")}
+	waitForApply(t, restored, 1)
+	if value, ok := restored.Get("accepted"); !ok || value != "first" {
+		t.Fatalf("restored duplicate changed state to %q, %v", value, ok)
+	}
+}
+
 func TestRestoreLegacySnapshot(t *testing.T) {
 	var data bytes.Buffer
 	if err := gob.NewEncoder(&data).Encode(map[string]string{"legacy": "value"}); err != nil {
