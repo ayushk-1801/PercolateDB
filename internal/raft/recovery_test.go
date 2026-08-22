@@ -194,6 +194,7 @@ func TestLeadershipTransitionsClearRecentAcks(t *testing.T) {
 		triggerCh: make(chan struct{}, 1),
 		storage:   &persistentTestStorage{},
 	}
+	cm.persistCond = sync.NewCond(&cm.mu)
 	atomic.StoreInt32(&cm.dead, 1)
 
 	cm.startLeader()

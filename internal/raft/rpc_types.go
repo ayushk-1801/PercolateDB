@@ -3,6 +3,7 @@ package raft
 type LogEntry struct {
 	Term    int
 	Command []byte
+	NoOp    bool
 }
 
 type RequestVoteArgs struct {

@@ -235,6 +235,11 @@ func (kv *KVStore) readApplyCh() {
 				kv.bytesAppliedSinceSnapshot = 0
 				kv.applyCond.Broadcast()
 				kv.mu.Unlock()
+			} else {
+				kv.mu.Lock()
+				kv.lastApplied = msg.CommandIndex
+				kv.applyCond.Broadcast()
+				kv.mu.Unlock()
 			}
 			continue
 		}

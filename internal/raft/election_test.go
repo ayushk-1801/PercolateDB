@@ -256,3 +256,37 @@ func TestPartitionedLeader(t *testing.T) {
 		t.Fatalf("New election failed")
 	}
 }
+
+func TestReadBarrierRequiresCurrentQuorum(t *testing.T) {
+	cluster := NewMockCluster(3)
+	defer cluster.Shutdown()
+
+	time.Sleep(time.Second)
+	leader, _ := cluster.CheckSingleLeader()
+	if leader == -1 {
+		t.Fatal("expected leader")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if index, err := cluster.nodes[leader].ReadBarrier(); err == nil {
+			if index == 0 {
+				t.Fatal("read barrier returned an uncommitted index")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("read barrier did not succeed after current-term no-op committed")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	cluster.nodes[leader].PauseElectionTimer(true)
+	for _, peer := range cluster.nodes[leader].peerIds {
+		cluster.SetLinkStatus(leader, peer, true)
+		cluster.SetLinkStatus(peer, leader, true)
+	}
+	if _, err := cluster.nodes[leader].ReadBarrier(); err == nil {
+		t.Fatal("read barrier succeeded without a quorum response")
+	}
+}

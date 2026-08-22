@@ -723,7 +723,7 @@ func (cm *ConsensusModule) Submit(command []byte) (int, int, bool) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 
-	if cm.state != Leader || cm.isKilled() {
+	if cm.state != Leader || cm.isKilled() || len(command) == 0 {
 		return -1, -1, false
 	}
 
@@ -782,7 +782,7 @@ func (cm *ConsensusModule) applier() {
 		cm.mu.Unlock()
 		for i, entry := range entries {
 			cm.applyCh <- ApplyMsg{
-				CommandValid: true,
+				CommandValid: !entry.NoOp,
 				Command:      entry.Command,
 				CommandIndex: lastApplied + i + 1,
 				CommandTerm:  entry.Term,
@@ -795,48 +795,103 @@ func (cm *ConsensusModule) applier() {
 	}
 }
 
-// LinearizableRead verifies leadership lease for consistent GET operations.
+// LinearizableRead verifies a quorum-confirmed ReadIndex for compatibility
+// with callers that only need the read safety result.
 func (cm *ConsensusModule) LinearizableRead() error {
-	cm.mu.Lock()
-	defer cm.mu.Unlock()
-
-	if cm.state != Leader {
-		return fmt.Errorf("not leader")
-	}
-
-	validAcks := 1 // self
-	now := time.Now()
-	for _, ackTime := range cm.recentAcks {
-		if now.Sub(ackTime) < 150*time.Millisecond {
-			validAcks++
-		}
-	}
-
-	if validAcks*2 > len(cm.peerIds)+1 {
-		return nil
-	}
-	return fmt.Errorf("leader lease expired")
+	_, err := cm.ReadBarrier()
+	return err
 }
 
+const readBarrierTimeout = 500 * time.Millisecond
+
+type readProbeResult struct {
+	term int
+	err  error
+}
+
+// ReadBarrier confirms the current leader with a quorum after the read begins,
+// then returns a committed index the state machine must apply before reading.
 func (cm *ConsensusModule) ReadBarrier() (int, error) {
 	cm.mu.Lock()
-	defer cm.mu.Unlock()
-
 	if cm.state != Leader {
+		cm.mu.Unlock()
 		return 0, fmt.Errorf("not leader")
 	}
+	if !cm.hasCommittedCurrentTermLocked() {
+		cm.mu.Unlock()
+		return 0, fmt.Errorf("leader has no committed entry in current term")
+	}
 
-	validAcks := 1
-	now := time.Now()
-	for _, ackTime := range cm.recentAcks {
-		if now.Sub(ackTime) < 150*time.Millisecond {
-			validAcks++
+	term := cm.currentTerm
+	prevLogIndex := cm.lastIncludedIndex + len(cm.log) - 1
+	prevLogTerm := cm.log[prevLogIndex-cm.lastIncludedIndex].Term
+	commitIndex := int(cm.commitIndex.Load())
+	peerIDs := append([]int(nil), cm.peerIds...)
+	cm.mu.Unlock()
+
+	quorum := len(peerIDs)/2 + 1
+	acknowledgements := 1 // self
+	if acknowledgements >= quorum {
+		return commitIndex, nil
+	}
+
+	results := make(chan readProbeResult, len(peerIDs))
+	for _, peerID := range peerIDs {
+		go func(peer int) {
+			args := AppendEntriesArgs{
+				Term:         term,
+				LeaderID:     cm.id,
+				PrevLogIndex: prevLogIndex,
+				PrevLogTerm:  prevLogTerm,
+				LeaderCommit: commitIndex,
+			}
+			var reply AppendEntriesReply
+			err := cm.server.SendAppendEntries(peer, args, &reply)
+			results <- readProbeResult{term: reply.Term, err: err}
+		}(peerID)
+	}
+
+	timeout := time.NewTimer(readBarrierTimeout)
+	defer timeout.Stop()
+	for remaining := len(peerIDs); remaining > 0; remaining-- {
+		select {
+		case result := <-results:
+			if result.term > term {
+				cm.mu.Lock()
+				if result.term > cm.currentTerm {
+					_ = cm.becomeFollower(result.term)
+				}
+				cm.mu.Unlock()
+				return 0, fmt.Errorf("leadership lost during read barrier")
+			}
+			if result.err == nil && result.term == term {
+				acknowledgements++
+				if acknowledgements >= quorum {
+					cm.mu.Lock()
+					stillLeader := cm.state == Leader && cm.currentTerm == term && cm.hasCommittedCurrentTermLocked()
+					readIndex := int(cm.commitIndex.Load())
+					cm.mu.Unlock()
+					if !stillLeader {
+						return 0, fmt.Errorf("leadership lost during read barrier")
+					}
+					return readIndex, nil
+				}
+			}
+		case <-timeout.C:
+			return 0, fmt.Errorf("read barrier timed out waiting for quorum")
 		}
 	}
 
-	if validAcks*2 <= len(cm.peerIds)+1 {
-		return 0, fmt.Errorf("leader lease expired")
-	}
+	return 0, fmt.Errorf("read barrier could not reach quorum")
+}
 
-	return int(cm.commitIndex.Load()), nil
+func (cm *ConsensusModule) hasCommittedCurrentTermLocked() bool {
+	commitIndex := int(cm.commitIndex.Load())
+	if commitIndex < cm.lastIncludedIndex {
+		return false
+	}
+	if commitIndex == cm.lastIncludedIndex {
+		return cm.lastIncludedTerm == cm.currentTerm
+	}
+	return cm.log[commitIndex-cm.lastIncludedIndex].Term == cm.currentTerm
 }

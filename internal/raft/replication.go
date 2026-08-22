@@ -10,6 +10,15 @@ func (cm *ConsensusModule) startLeader() {
 	cm.recentAcks = make(map[int]time.Time)
 	cm.dlog("Became LEADER for term %d", cm.currentTerm)
 
+	// A current-term commitment is required before the leader can safely serve
+	// a linearizable read. This internal entry is never sent to the application.
+	cm.log = append(cm.log, LogEntry{Term: cm.currentTerm, NoOp: true})
+	cm.persistCond.Broadcast()
+	select {
+	case cm.triggerCh <- struct{}{}:
+	default:
+	}
+
 	lastLogIndex := cm.lastIncludedIndex + len(cm.log) - 1
 
 	for _, peerId := range cm.peerIds {
