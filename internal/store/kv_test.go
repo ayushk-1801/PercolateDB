@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ayushk-1801/PercolateDB/internal/command"
 	"github.com/ayushk-1801/PercolateDB/internal/raft"
 )
 
@@ -44,13 +45,28 @@ func waitForApply(t *testing.T, kv *KVStore, index int) {
 	}
 }
 
-func decodeSnapshot(t *testing.T, data []byte) map[string]string {
+func encodeMutation(t *testing.T, clientID, sequence uint64, operation command.MutationOperation, key, value string) []byte {
 	t.Helper()
-	var db map[string]string
-	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&db); err != nil {
+	data, err := command.EncodeMutation(command.Mutation{
+		ClientID:  clientID,
+		Sequence:  sequence,
+		Operation: operation,
+		Key:       key,
+		Value:     value,
+	})
+	if err != nil {
+		t.Fatalf("encode mutation: %v", err)
+	}
+	return data
+}
+
+func decodeStoreSnapshot(t *testing.T, data []byte) snapshotState {
+	t.Helper()
+	state, err := decodeSnapshot(data)
+	if err != nil {
 		t.Fatalf("decode snapshot: %v", err)
 	}
-	return db
+	return state
 }
 
 func TestApplyPutDeleteAndSnapshotRestore(t *testing.T) {
@@ -58,9 +74,9 @@ func TestApplyPutDeleteAndSnapshotRestore(t *testing.T) {
 	kv := NewKVStore(applyCh, nil)
 	t.Cleanup(func() { close(applyCh) })
 
-	applyCh <- raft.ApplyMsg{CommandValid: true, CommandIndex: 1, Command: Op{Operation: "PUT", Key: "a", Value: "one"}}
-	applyCh <- raft.ApplyMsg{CommandValid: true, CommandIndex: 2, Command: Op{Operation: "PUT", Key: "b", Value: "two"}}
-	applyCh <- raft.ApplyMsg{CommandValid: true, CommandIndex: 3, Command: Op{Operation: "DELETE", Key: "a"}}
+	applyCh <- raft.ApplyMsg{CommandValid: true, CommandIndex: 1, Command: encodeMutation(t, 1, 1, command.Put, "a", "one")}
+	applyCh <- raft.ApplyMsg{CommandValid: true, CommandIndex: 2, Command: encodeMutation(t, 1, 2, command.Put, "b", "two")}
+	applyCh <- raft.ApplyMsg{CommandValid: true, CommandIndex: 3, Command: encodeMutation(t, 1, 3, command.Delete, "a", "")}
 	waitForApply(t, kv, 3)
 
 	if _, ok := kv.Get("a"); ok {
@@ -89,11 +105,7 @@ func TestSnapshotAtApplyThresholdDoesNotDeadlock(t *testing.T) {
 		applyCh <- raft.ApplyMsg{
 			CommandValid: true,
 			CommandIndex: index,
-			Command: Op{
-				Operation: "PUT",
-				Key:       fmt.Sprintf("key-%03d", index),
-				Value:     fmt.Sprintf("value-%03d", index),
-			},
+			Command:      encodeMutation(t, 1, uint64(index), command.Put, fmt.Sprintf("key-%03d", index), fmt.Sprintf("value-%03d", index)),
 		}
 	}
 
@@ -104,11 +116,11 @@ func TestSnapshotAtApplyThresholdDoesNotDeadlock(t *testing.T) {
 		if snapshot.index != 100 {
 			t.Fatalf("snapshot index = %d; want 100", snapshot.index)
 		}
-		db := decodeSnapshot(t, snapshot.data)
-		if len(db) != 100 {
-			t.Fatalf("snapshot contains %d keys; want 100", len(db))
+		state := decodeStoreSnapshot(t, snapshot.data)
+		if len(state.DB) != 100 {
+			t.Fatalf("snapshot contains %d keys; want 100", len(state.DB))
 		}
-		if got := db["key-100"]; got != "value-100" {
+		if got := state.DB["key-100"]; got != "value-100" {
 			t.Fatalf("snapshot key-100 = %q; want %q", got, "value-100")
 		}
 	case <-time.After(2 * time.Second):
@@ -121,11 +133,15 @@ func TestApplySnapshotMessageReplacesState(t *testing.T) {
 	kv := NewKVStore(applyCh, nil)
 	t.Cleanup(func() { close(applyCh) })
 
-	applyCh <- raft.ApplyMsg{CommandValid: true, CommandIndex: 1, Command: Op{Operation: "PUT", Key: "old", Value: "value"}}
+	applyCh <- raft.ApplyMsg{CommandValid: true, CommandIndex: 1, Command: encodeMutation(t, 1, 1, command.Put, "old", "value")}
 	waitForApply(t, kv, 1)
 
 	var data bytes.Buffer
-	if err := gob.NewEncoder(&data).Encode(map[string]string{"new": "state"}); err != nil {
+	if err := gob.NewEncoder(&data).Encode(snapshotState{
+		Version: snapshotVersion,
+		DB:      map[string]string{"new": "state"},
+		Dedup:   map[uint64]dedupEntry{},
+	}); err != nil {
 		t.Fatalf("encode snapshot: %v", err)
 	}
 	applyCh <- raft.ApplyMsg{CommandValid: false, CommandIndex: 50, Data: data.Bytes()}
@@ -166,11 +182,7 @@ func TestConcurrentReadsAndSnapshotsDuringApply(t *testing.T) {
 		applyCh <- raft.ApplyMsg{
 			CommandValid: true,
 			CommandIndex: index,
-			Command: Op{
-				Operation: "PUT",
-				Key:       "shared",
-				Value:     fmt.Sprintf("value-%03d", index),
-			},
+			Command:      encodeMutation(t, 1, uint64(index), command.Put, "shared", fmt.Sprintf("value-%03d", index)),
 		}
 	}
 	waitForApply(t, kv, 200)
@@ -179,5 +191,46 @@ func TestConcurrentReadsAndSnapshotsDuringApply(t *testing.T) {
 
 	if value, ok := kv.Get("shared"); !ok || value != "value-200" {
 		t.Fatalf("Get(shared) = %q, %v; want %q, true", value, ok, "value-200")
+	}
+}
+
+func TestDuplicateMutationDoesNotReexecuteAfterSnapshotRestore(t *testing.T) {
+	applyCh := make(chan raft.ApplyMsg, 2)
+	kv := NewKVStore(applyCh, nil)
+	t.Cleanup(func() { close(applyCh) })
+
+	first := encodeMutation(t, 99, 1, command.Put, "key", "first")
+	applyCh <- raft.ApplyMsg{CommandValid: true, CommandIndex: 1, Command: first}
+	waitForApply(t, kv, 1)
+	snapshot := kv.Snapshot()
+
+	restoredCh := make(chan raft.ApplyMsg, 1)
+	restored := NewKVStore(restoredCh, nil)
+	t.Cleanup(func() { close(restoredCh) })
+	restored.RestoreFromSnapshot(snapshot)
+	restoredCh <- raft.ApplyMsg{
+		CommandValid: true,
+		CommandIndex: 1,
+		Command:      encodeMutation(t, 99, 1, command.Put, "key", "duplicate"),
+	}
+	waitForApply(t, restored, 1)
+
+	if value, ok := restored.Get("key"); !ok || value != "first" {
+		t.Fatalf("Get(key) = %q, %v; want %q, true", value, ok, "first")
+	}
+}
+
+func TestRestoreLegacySnapshot(t *testing.T) {
+	var data bytes.Buffer
+	if err := gob.NewEncoder(&data).Encode(map[string]string{"legacy": "value"}); err != nil {
+		t.Fatalf("encode legacy snapshot: %v", err)
+	}
+
+	applyCh := make(chan raft.ApplyMsg)
+	kv := NewKVStore(applyCh, nil)
+	t.Cleanup(func() { close(applyCh) })
+	kv.RestoreFromSnapshot(data.Bytes())
+	if value, ok := kv.Get("legacy"); !ok || value != "value" {
+		t.Fatalf("Get(legacy) = %q, %v; want %q, true", value, ok, "value")
 	}
 }

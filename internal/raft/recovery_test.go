@@ -153,7 +153,7 @@ func TestRestoreReplaysCommittedSuffix(t *testing.T) {
 		LastIncludedTerm:  0,
 	})
 	storage.logs = [][]byte{
-		encodeTestLogEntry(t, LogEntry{Term: 3, Command: "restored"}),
+		encodeTestLogEntry(t, LogEntry{Term: 3, Command: []byte("restored")}),
 	}
 
 	applyCh := make(chan ApplyMsg, 2)
@@ -168,8 +168,8 @@ func TestRestoreReplaysCommittedSuffix(t *testing.T) {
 		if msg.CommandIndex != 1 {
 			t.Fatalf("expected apply index 1, got %d", msg.CommandIndex)
 		}
-		if got, ok := msg.Command.(string); !ok || got != "restored" {
-			t.Fatalf("expected restored command, got %#v", msg.Command)
+		if got := string(msg.Command); got != "restored" {
+			t.Fatalf("expected restored command, got %q", got)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for restored committed entry to apply")

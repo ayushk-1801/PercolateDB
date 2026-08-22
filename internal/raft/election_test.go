@@ -239,7 +239,7 @@ func TestPartitionedLeader(t *testing.T) {
 	for _, p := range cluster.nodes[leader].peerIds {
 		cluster.SetLinkStatus(leader, p, true)
 	}
-	idx, _, _ := cluster.nodes[leader].Submit("p-write")
+	idx, _, _ := cluster.nodes[leader].Submit([]byte("p-write"))
 	time.Sleep(1 * time.Second)
 	cluster.nodes[leader].mu.Lock()
 	if int(cluster.nodes[leader].commitIndex.Load()) >= idx {

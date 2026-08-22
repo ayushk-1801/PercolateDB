@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -90,5 +91,23 @@ func TestHTTPAndGRPCServicesShutdown(t *testing.T) {
 	case err := <-serveErrors:
 		t.Fatalf("server returned an unexpected error: %v", err)
 	default:
+	}
+}
+
+func TestMutationIdentity(t *testing.T) {
+	request := httptest.NewRequest(http.MethodPost, "/kv/key", nil)
+	request.Header.Set(clientIDHeader, "42")
+	request.Header.Set(sequenceHeader, "7")
+	clientID, sequence, err := mutationIdentity(request)
+	if err != nil {
+		t.Fatalf("mutationIdentity: %v", err)
+	}
+	if clientID != 42 || sequence != 7 {
+		t.Fatalf("mutationIdentity = (%d, %d); want (42, 7)", clientID, sequence)
+	}
+
+	request.Header.Del(sequenceHeader)
+	if _, _, err := mutationIdentity(request); err == nil {
+		t.Fatal("mutationIdentity accepted a missing sequence")
 	}
 }

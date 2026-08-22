@@ -8,13 +8,20 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ayushk-1801/PercolateDB/internal/command"
 	"github.com/ayushk-1801/PercolateDB/internal/raft"
 )
 
-type Op struct {
-	Operation string
-	Key       string
-	Value     string
+const snapshotVersion uint8 = 1
+
+type dedupEntry struct {
+	LastSequence uint64
+}
+
+type snapshotState struct {
+	Version uint8
+	DB      map[string]string
+	Dedup   map[uint64]dedupEntry
 }
 
 type Snapshotter interface {
@@ -22,8 +29,9 @@ type Snapshotter interface {
 }
 
 type KVStore struct {
-	mu sync.RWMutex
-	db map[string]string
+	mu    sync.RWMutex
+	db    map[string]string
+	dedup map[uint64]dedupEntry
 
 	applyCh <-chan raft.ApplyMsg
 	node    Snapshotter
@@ -35,6 +43,7 @@ type KVStore struct {
 func NewKVStore(applyCh <-chan raft.ApplyMsg, node Snapshotter) *KVStore {
 	kv := &KVStore{
 		db:      make(map[string]string),
+		dedup:   make(map[uint64]dedupEntry),
 		applyCh: applyCh,
 		node:    node,
 	}
@@ -55,39 +64,84 @@ func (kv *KVStore) Snapshot() []byte {
 func (kv *KVStore) snapshotLocked() []byte {
 	var buf bytes.Buffer
 	enc := gob.NewEncoder(&buf)
-	if err := enc.Encode(kv.db); err != nil {
+	state := snapshotState{
+		Version: snapshotVersion,
+		DB:      kv.db,
+		Dedup:   kv.dedup,
+	}
+	if err := enc.Encode(state); err != nil {
 		panic(err)
 	}
 	return buf.Bytes()
 }
 
 func (kv *KVStore) RestoreFromSnapshot(data []byte) {
-	var db map[string]string
-	dec := gob.NewDecoder(bytes.NewBuffer(data))
-	if err := dec.Decode(&db); err != nil {
+	state, err := decodeSnapshot(data)
+	if err != nil {
 		panic(err)
 	}
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
-	kv.restoreFromSnapshotLocked(db)
+	kv.restoreFromSnapshotLocked(state)
 }
 
-func (kv *KVStore) restoreFromSnapshotLocked(db map[string]string) {
-	kv.db = db
+func decodeSnapshot(data []byte) (snapshotState, error) {
+	var state snapshotState
+	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&state); err == nil {
+		if state.Version != snapshotVersion {
+			return snapshotState{}, fmt.Errorf("unsupported snapshot version %d", state.Version)
+		}
+		if state.DB == nil {
+			state.DB = make(map[string]string)
+		}
+		if state.Dedup == nil {
+			state.Dedup = make(map[uint64]dedupEntry)
+		}
+		return state, nil
+	}
+
+	// Version 0 snapshots contained only the KV map. They remain readable, but
+	// naturally cannot recover deduplication state created before version 1.
+	var legacyDB map[string]string
+	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&legacyDB); err != nil {
+		return snapshotState{}, fmt.Errorf("decode snapshot: %w", err)
+	}
+	return snapshotState{
+		Version: snapshotVersion,
+		DB:      legacyDB,
+		Dedup:   make(map[uint64]dedupEntry),
+	}, nil
+}
+
+func (kv *KVStore) restoreFromSnapshotLocked(state snapshotState) {
+	kv.db = state.DB
+	kv.dedup = state.Dedup
+}
+
+func (kv *KVStore) applyMutationLocked(mutation command.Mutation) {
+	if entry, found := kv.dedup[mutation.ClientID]; found && mutation.Sequence <= entry.LastSequence {
+		return
+	}
+
+	switch mutation.Operation {
+	case command.Put:
+		kv.db[mutation.Key] = mutation.Value
+	case command.Delete:
+		delete(kv.db, mutation.Key)
+	}
+	kv.dedup[mutation.ClientID] = dedupEntry{LastSequence: mutation.Sequence}
 }
 
 func (kv *KVStore) readApplyCh() {
 	for msg := range kv.applyCh {
 		if !msg.CommandValid {
 			if len(msg.Data) > 0 {
-				kv.mu.Lock()
-				var db map[string]string
-				dec := gob.NewDecoder(bytes.NewBuffer(msg.Data))
-				if err := dec.Decode(&db); err != nil {
-					kv.mu.Unlock()
+				state, err := decodeSnapshot(msg.Data)
+				if err != nil {
 					panic(err)
 				}
-				kv.restoreFromSnapshotLocked(db)
+				kv.mu.Lock()
+				kv.restoreFromSnapshotLocked(state)
 				kv.lastApplied = msg.CommandIndex
 				kv.applyCond.Broadcast()
 				kv.mu.Unlock()
@@ -95,28 +149,24 @@ func (kv *KVStore) readApplyCh() {
 			continue
 		}
 
-		op, ok := msg.Command.(Op)
-		if ok {
-			var snapshotData []byte
-			kv.mu.Lock()
-			switch op.Operation {
-			case "PUT":
-				kv.db[op.Key] = op.Value
-			case "DELETE":
-				delete(kv.db, op.Key)
-			}
+		mutation, err := command.DecodeMutation(msg.Command)
+		if err != nil {
+			panic(fmt.Errorf("decode replicated command at index %d: %w", msg.CommandIndex, err))
+		}
 
-			kv.lastApplied = msg.CommandIndex
-			kv.applyCond.Broadcast()
+		var snapshotData []byte
+		kv.mu.Lock()
+		kv.applyMutationLocked(mutation)
+		kv.lastApplied = msg.CommandIndex
+		kv.applyCond.Broadcast()
 
-			if msg.CommandIndex%100 == 0 && kv.node != nil {
-				snapshotData = kv.snapshotLocked()
-			}
-			kv.mu.Unlock()
+		if msg.CommandIndex%100 == 0 && kv.node != nil {
+			snapshotData = kv.snapshotLocked()
+		}
+		kv.mu.Unlock()
 
-			if snapshotData != nil {
-				kv.node.Snapshot(msg.CommandIndex, snapshotData)
-			}
+		if snapshotData != nil {
+			kv.node.Snapshot(msg.CommandIndex, snapshotData)
 		}
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ayushk-1801/PercolateDB/internal/command"
 	"github.com/ayushk-1801/PercolateDB/internal/raft"
 	"github.com/ayushk-1801/PercolateDB/internal/store"
 	"github.com/ayushk-1801/PercolateDB/internal/transport"
@@ -333,6 +334,23 @@ type HTTPServer struct {
 	peerClientAddresses map[int]string
 }
 
+const (
+	clientIDHeader = "X-Percolate-Client-ID"
+	sequenceHeader = "X-Percolate-Sequence"
+)
+
+func mutationIdentity(r *http.Request) (uint64, uint64, error) {
+	clientID, err := strconv.ParseUint(r.Header.Get(clientIDHeader), 10, 64)
+	if err != nil || clientID == 0 {
+		return 0, 0, fmt.Errorf("%s must be a non-zero unsigned integer", clientIDHeader)
+	}
+	sequence, err := strconv.ParseUint(r.Header.Get(sequenceHeader), 10, 64)
+	if err != nil || sequence == 0 {
+		return 0, 0, fmt.Errorf("%s must be a non-zero unsigned integer", sequenceHeader)
+	}
+	return clientID, sequence, nil
+}
+
 func (s *HTTPServer) handleStats(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -415,8 +433,17 @@ func (s *HTTPServer) handleKV(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var op store.Op
-	op.Key = key
+	clientID, sequence, err := mutationIdentity(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	mutation := command.Mutation{
+		ClientID: clientID,
+		Sequence: sequence,
+		Key:      key,
+	}
 
 	if r.Method == http.MethodPost {
 		var body struct{ Value string }
@@ -424,16 +451,22 @@ func (s *HTTPServer) handleKV(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Invalid JSON", http.StatusBadRequest)
 			return
 		}
-		op.Operation = "PUT"
-		op.Value = body.Value
+		mutation.Operation = command.Put
+		mutation.Value = body.Value
 	} else if r.Method == http.MethodDelete {
-		op.Operation = "DELETE"
+		mutation.Operation = command.Delete
 	} else {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	index, _, isLeader := s.node.Submit(op)
+	encodedMutation, err := command.EncodeMutation(mutation)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	index, _, isLeader := s.node.Submit(encodedMutation)
 	if !isLeader {
 		http.Error(w, "Leadership lost", http.StatusServiceUnavailable)
 		return
@@ -789,7 +822,6 @@ func parseNodeConfig() (nodeConfig, error) {
 }
 
 func main() {
-	gob.Register(store.Op{})
 	config, err := parseNodeConfig()
 	if err != nil {
 		log.Printf("invalid node configuration: %v", err)

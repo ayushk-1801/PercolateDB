@@ -2,7 +2,7 @@ package raft
 
 type LogEntry struct {
 	Term    int
-	Command interface{}
+	Command []byte
 }
 
 type RequestVoteArgs struct {

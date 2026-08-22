@@ -52,7 +52,7 @@ type persistentMeta struct {
 
 type ApplyMsg struct {
 	CommandValid bool
-	Command      interface{}
+	Command      []byte
 	CommandIndex int
 	CommandTerm  int
 	Data         []byte
@@ -719,7 +719,7 @@ func (cm *ConsensusModule) AppendEntries(args AppendEntriesArgs, reply *AppendEn
 	return nil
 }
 
-func (cm *ConsensusModule) Submit(command interface{}) (int, int, bool) {
+func (cm *ConsensusModule) Submit(command []byte) (int, int, bool) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 
@@ -732,7 +732,7 @@ func (cm *ConsensusModule) Submit(command interface{}) (int, int, bool) {
 
 	cm.log = append(cm.log, LogEntry{
 		Term:    term,
-		Command: command,
+		Command: append([]byte(nil), command...),
 	})
 
 	cm.persistCond.Broadcast()

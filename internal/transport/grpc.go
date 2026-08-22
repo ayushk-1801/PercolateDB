@@ -1,9 +1,7 @@
 package transport
 
 import (
-	"bytes"
 	"context"
-	"encoding/gob"
 	"net"
 	"sync"
 	"time"
@@ -85,18 +83,10 @@ func (gt *GrpcTransport) SendAppendEntries(peerId int, args raft.AppendEntriesAr
 	}
 
 	pbEntries := make([]*raftpb.LogEntry, len(args.Entries))
-	var buf bytes.Buffer
 	for i, entry := range args.Entries {
-		buf.Reset()
-		enc := gob.NewEncoder(&buf)
-		if err := enc.Encode(&entry.Command); err != nil {
-			return err
-		}
-		cmdBytes := make([]byte, buf.Len())
-		copy(cmdBytes, buf.Bytes())
 		pbEntries[i] = &raftpb.LogEntry{
 			Term:    int64(entry.Term),
-			Command: cmdBytes,
+			Command: append([]byte(nil), entry.Command...),
 		}
 	}
 
@@ -171,14 +161,9 @@ func (gt *GrpcTransport) RequestVote(ctx context.Context, args *raftpb.RequestVo
 func (gt *GrpcTransport) AppendEntries(ctx context.Context, args *raftpb.AppendEntriesArgs) (*raftpb.AppendEntriesReply, error) {
 	raftEntries := make([]raft.LogEntry, len(args.Entries))
 	for i, entry := range args.Entries {
-		var command interface{}
-		dec := gob.NewDecoder(bytes.NewReader(entry.Command))
-		if err := dec.Decode(&command); err != nil {
-			return nil, err
-		}
 		raftEntries[i] = raft.LogEntry{
 			Term:    int(entry.Term),
-			Command: command,
+			Command: append([]byte(nil), entry.Command...),
 		}
 	}
 

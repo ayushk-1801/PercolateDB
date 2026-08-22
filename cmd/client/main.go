@@ -2,14 +2,32 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
 )
+
+const (
+	clientIDHeader = "X-Percolate-Client-ID"
+	sequenceHeader = "X-Percolate-Sequence"
+)
+
+func newClientID() (uint64, error) {
+	var clientID uint64
+	for clientID == 0 {
+		if err := binary.Read(rand.Reader, binary.BigEndian, &clientID); err != nil {
+			return 0, err
+		}
+	}
+	return clientID, nil
+}
 
 func main() {
 	addr := flag.String("addr", "localhost:8080", "Address of any cluster node")
@@ -17,11 +35,26 @@ func main() {
 	key := flag.String("key", "", "Key")
 	val := flag.String("val", "", "Value (for PUT)")
 	retries := flag.Int("retries", 5, "Number of retries")
+	clientIDFlag := flag.Uint64("client-id", 0, "Stable non-zero client ID; generated when omitted")
+	sequence := flag.Uint64("sequence", 1, "Non-zero request sequence number")
 	flag.Parse()
 
 	if *key == "" {
 		fmt.Println("Key is required")
 		os.Exit(1)
+	}
+	if *sequence == 0 {
+		fmt.Println("Sequence must be non-zero")
+		os.Exit(1)
+	}
+	clientID := *clientIDFlag
+	if clientID == 0 {
+		var err error
+		clientID, err = newClientID()
+		if err != nil {
+			fmt.Printf("Generate client ID: %v\n", err)
+			os.Exit(1)
+		}
 	}
 
 	url := fmt.Sprintf("http://%s/kv/%s", *addr, *key)
@@ -35,10 +68,24 @@ func main() {
 			resp, err = http.Get(url)
 		case "PUT":
 			body, _ := json.Marshal(map[string]string{"Value": *val})
-			resp, err = http.Post(url, "application/json", bytes.NewBuffer(body))
+			req, requestErr := http.NewRequest(http.MethodPost, url, bytes.NewBuffer(body))
+			if requestErr == nil {
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set(clientIDHeader, strconv.FormatUint(clientID, 10))
+				req.Header.Set(sequenceHeader, strconv.FormatUint(*sequence, 10))
+				resp, err = http.DefaultClient.Do(req)
+			} else {
+				err = requestErr
+			}
 		case "DELETE":
-			req, _ := http.NewRequest(http.MethodDelete, url, nil)
-			resp, err = http.DefaultClient.Do(req)
+			req, requestErr := http.NewRequest(http.MethodDelete, url, nil)
+			if requestErr == nil {
+				req.Header.Set(clientIDHeader, strconv.FormatUint(clientID, 10))
+				req.Header.Set(sequenceHeader, strconv.FormatUint(*sequence, 10))
+				resp, err = http.DefaultClient.Do(req)
+			} else {
+				err = requestErr
+			}
 		default:
 			fmt.Printf("Unknown operation: %s\n", *op)
 			os.Exit(1)

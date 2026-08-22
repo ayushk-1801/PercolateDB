@@ -1,7 +1,6 @@
 package bench
 
 import (
-	"encoding/gob"
 	"fmt"
 	"net"
 	"net/http"
@@ -11,13 +10,8 @@ import (
 	"time"
 
 	"github.com/ayushk-1801/PercolateDB/internal/raft"
-	"github.com/ayushk-1801/PercolateDB/internal/store"
 	"github.com/ayushk-1801/PercolateDB/internal/transport"
 )
-
-func init() {
-	gob.Register(store.Op{})
-}
 
 type benchCluster struct {
 	cms     []*raft.ConsensusModule
@@ -142,8 +136,7 @@ func runBenchmark(b *testing.B, transportType string, useSnapshots bool) {
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			op := store.Op{Operation: "PUT", Key: "k", Value: "v"}
-			index, _, isLeader := cluster.cms[leader].Submit(op)
+			index, _, isLeader := cluster.cms[leader].Submit([]byte("benchmark"))
 			if !isLeader {
 				return
 			}
