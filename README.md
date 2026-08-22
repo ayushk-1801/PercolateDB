@@ -35,7 +35,7 @@ The system is designed with a clean separation of concerns:
 ## Getting Started
 
 ### Prerequisites
-- Go 1.22+
+- Go 1.26.1+
 - Linux/macOS (for `fsync` and file locking)
 
 ### Installation
